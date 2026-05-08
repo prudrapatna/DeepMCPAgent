@@ -24,20 +24,24 @@ Physiological time series exhibit two natural timescales:
     into a compact activity-level representation.  The *global dynamics
     predictor* propagates this representation forward in time.
 
-Training objective (JEPA)
---------------------------
-No decoder.  All loss terms are in latent space:
+Gaussian collapse prevention (Le World Model update)
+-----------------------------------------------------
+Both dynamics predictors output a **diagonal Gaussian** N(μ, diag(σ²)) over
+the next latent state, and training minimises Gaussian NLL instead of L2/smooth-L1:
 
-  L_local  = smooth_l1(pred_local_z_{t+1},  sg(enc(x_{t+1})))
-  L_global = smooth_l1(pred_global_z_{t+H}, sg(enc_global(z_{t..t+H-1})))
+  L_local  = GaussNLL(μ_local,  log σ²_local,  sg(enc(x_{t+1})))
+  L_global = GaussNLL(μ_global, log σ²_global, sg(enc_global(z_{t+H..})))
 
-Where sg(·) denotes stop-gradient through the target encoder (EMA copy).
+The log σ² term prevents collapse: if the encoder maps all windows to the same
+vector, the predictor cannot reduce σ² without paying a penalty, so it must
+produce informative state representations.  VICReg variance regularisation is
+additionally applied to the batch of per-window state vectors.
 
 Downstream tasks enabled by this world model
 --------------------------------------------
   • Heart rate / SpO2 estimation    (fine-tune on labelled windows)
   • Activity recognition            (linear probe on global state)
-  • Anomaly detection (arrhythmia)  (reconstruction error / outlier score)
+  • Anomaly detection (arrhythmia)  (high predicted σ² → uncertainty signal)
   • Sleep stage classification      (global state sequence → LSTM)
 """
 
@@ -53,6 +57,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from .backbone import ViT1D, TransformerBlock
+from .collapse import gaussian_nll, vicreg_loss
 from .embedding import MultimodalPatchEmbed
 from .masking import MaskingConfig, TemporalBlockMasker, gather_tokens
 
@@ -111,11 +116,20 @@ class WorldModelConfig:
         target_block_size_ratio=0.30,
     ))
 
+    # --- Gaussian collapse prevention ---------------------------------------
+    # Predicted log σ² is clamped to [log_var_min, log_var_max]
+    log_var_min: float = -10.0
+    log_var_max: float = 10.0
+    # VICReg regularisation on batch state vectors
+    vicreg_weight: float = 1.0
+    vicreg_var_w: float = 25.0
+    vicreg_cov_w: float = 1.0
+    vicreg_gamma: float = 1.0    # target min std per state dimension
+
     # --- Loss weights -------------------------------------------------------
     local_loss_weight: float = 1.0
     global_loss_weight: float = 0.5
     jepa_loss_weight: float = 1.0
-    loss_beta: float = 1.0       # smooth-L1 beta
 
 
 # ---------------------------------------------------------------------------
@@ -125,10 +139,12 @@ class WorldModelConfig:
 
 class LocalDynamicsPredictor(nn.Module):
     """
-    Predict the latent state of the next window given the current state.
+    Gaussian one-step dynamics predictor: z_t → N(μ_{t+1}, diag(σ²_{t+1})).
 
-    Architecture: small MLP + residual, no attention needed for one-step
-    prediction.  Optionally conditioned on an action embedding.
+    Outputs a diagonal Gaussian over the next window's latent state.  Training
+    with Gaussian NLL prevents collapse: if all states are identical, σ² must
+    be large (penalised by log σ²), so the encoder is forced to be informative.
+    Optionally conditioned on an activity-class action embedding.
     """
 
     def __init__(
@@ -136,30 +152,43 @@ class LocalDynamicsPredictor(nn.Module):
         state_dim: int,
         hidden_dim: int,
         action_dim: int = 0,
+        log_var_min: float = -10.0,
+        log_var_max: float = 10.0,
     ) -> None:
         super().__init__()
+        self.log_var_min = log_var_min
+        self.log_var_max = log_var_max
         in_dim = state_dim + action_dim
-        self.net = nn.Sequential(
+        self.trunk = nn.Sequential(
             nn.LayerNorm(in_dim),
             nn.Linear(in_dim, hidden_dim),
             nn.GELU(),
             nn.Linear(hidden_dim, hidden_dim),
             nn.GELU(),
-            nn.Linear(hidden_dim, state_dim),
         )
-        self.residual_proj = nn.Linear(state_dim, state_dim, bias=False)
+        self.residual_proj = nn.Linear(state_dim, hidden_dim, bias=False)
+        self.mu_head = nn.Linear(hidden_dim, state_dim)
+        self.log_var_head = nn.Linear(hidden_dim, state_dim)
+        nn.init.zeros_(self.log_var_head.bias)
+        nn.init.trunc_normal_(self.log_var_head.weight, std=0.02)
 
-    def forward(self, z: Tensor, action: Optional[Tensor] = None) -> Tensor:
+    def forward(
+        self, z: Tensor, action: Optional[Tensor] = None
+    ) -> tuple[Tensor, Tensor]:
         """
         Args:
             z:      (B, state_dim) current latent state
             action: (B, action_dim) optional action embedding
 
         Returns:
-            (B, state_dim) predicted next latent state
+            mu      : (B, state_dim) predicted mean of next state
+            log_var : (B, state_dim) predicted log-variance (clamped)
         """
         inp = torch.cat([z, action], dim=-1) if action is not None else z
-        return self.residual_proj(z) + self.net(inp)
+        h = self.trunk(inp) + self.residual_proj(z)
+        mu = self.mu_head(h)
+        log_var = self.log_var_head(h).clamp(self.log_var_min, self.log_var_max)
+        return mu, log_var
 
 
 # ---------------------------------------------------------------------------
@@ -199,7 +228,10 @@ class GlobalStateEncoder(nn.Module):
 
 class GlobalDynamicsPredictor(nn.Module):
     """
-    Predict a global state vector `prediction_horizon` steps into the future.
+    Gaussian multi-step dynamics predictor for activity-level states.
+
+    Outputs N(μ_{t+H}, diag(σ²_{t+H})) given the current global state g_t.
+    Same Gaussian collapse-prevention rationale as LocalDynamicsPredictor.
     """
 
     def __init__(
@@ -208,31 +240,44 @@ class GlobalDynamicsPredictor(nn.Module):
         hidden_dim: int,
         horizon: int,
         action_dim: int = 0,
+        log_var_min: float = -10.0,
+        log_var_max: float = 10.0,
     ) -> None:
         super().__init__()
         self.horizon = horizon
+        self.log_var_min = log_var_min
+        self.log_var_max = log_var_max
         in_dim = global_dim + action_dim
-        self.net = nn.Sequential(
+        self.trunk = nn.Sequential(
             nn.LayerNorm(in_dim),
             nn.Linear(in_dim, hidden_dim),
             nn.GELU(),
             nn.Linear(hidden_dim, hidden_dim),
             nn.GELU(),
-            nn.Linear(hidden_dim, global_dim),
         )
-        self.residual_proj = nn.Linear(global_dim, global_dim, bias=False)
+        self.residual_proj = nn.Linear(global_dim, hidden_dim, bias=False)
+        self.mu_head = nn.Linear(hidden_dim, global_dim)
+        self.log_var_head = nn.Linear(hidden_dim, global_dim)
+        nn.init.zeros_(self.log_var_head.bias)
+        nn.init.trunc_normal_(self.log_var_head.weight, std=0.02)
 
-    def forward(self, g: Tensor, action: Optional[Tensor] = None) -> Tensor:
+    def forward(
+        self, g: Tensor, action: Optional[Tensor] = None
+    ) -> tuple[Tensor, Tensor]:
         """
         Args:
             g:      (B, global_dim) current global state
             action: (B, action_dim) optional
 
         Returns:
-            (B, global_dim) predicted global state at t + horizon
+            mu      : (B, global_dim) predicted mean of future global state
+            log_var : (B, global_dim) predicted log-variance (clamped)
         """
         inp = torch.cat([g, action], dim=-1) if action is not None else g
-        return self.residual_proj(g) + self.net(inp)
+        h = self.trunk(inp) + self.residual_proj(g)
+        mu = self.mu_head(h)
+        log_var = self.log_var_head(h).clamp(self.log_var_min, self.log_var_max)
+        return mu, log_var
 
 
 # ---------------------------------------------------------------------------
@@ -332,14 +377,16 @@ class LeWorldModel(nn.Module):
         )
         action_dim = cfg.action_embed_dim if self.action_embed is not None else 0
 
-        # ---- local dynamics predictor --------------------------------------
+        # ---- local dynamics predictor (Gaussian) ---------------------------
         self.local_predictor = LocalDynamicsPredictor(
             state_dim=cfg.state_dim,
             hidden_dim=cfg.local_pred_hidden,
             action_dim=action_dim,
+            log_var_min=cfg.log_var_min,
+            log_var_max=cfg.log_var_max,
         )
 
-        # ---- global state encoder + predictor ------------------------------
+        # ---- global state encoder + predictor (Gaussian) -------------------
         self.global_encoder = GlobalStateEncoder(
             state_dim=cfg.state_dim,
             out_dim=cfg.global_enc_dim,
@@ -351,6 +398,8 @@ class LeWorldModel(nn.Module):
             hidden_dim=cfg.global_pred_hidden,
             horizon=cfg.prediction_horizon,
             action_dim=action_dim,
+            log_var_min=cfg.log_var_min,
+            log_var_max=cfg.log_var_max,
         )
 
         # ---- intra-window JEPA masker --------------------------------------
@@ -440,18 +489,22 @@ class LeWorldModel(nn.Module):
                 tgt_states.append(s_tgt)
 
         # ----------------------------------------------------------------
-        # 2. Local dynamics loss  (predict z_{t+1} from z_t)
+        # 2. Local dynamics loss  — Gaussian NLL: predict z_{t+1} from z_t
         # ----------------------------------------------------------------
         local_losses: list[Tensor] = []
         for t in range(T_seq - 1):
             act_emb = self._action_emb(actions, t)
-            z_pred = self.local_predictor(states[t], act_emb)   # (B, state_dim)
+            mu_l, lv_l = self.local_predictor(states[t], act_emb)   # (B, state_dim) each
             z_tgt = F.layer_norm(tgt_states[t + 1], [tgt_states[t + 1].shape[-1]])
-            local_losses.append(F.smooth_l1_loss(z_pred, z_tgt.detach(), beta=cfg.loss_beta))
-        local_loss = torch.stack(local_losses).mean() if local_losses else ppg_seq.new_zeros(1).squeeze()
+            local_losses.append(gaussian_nll(mu_l, lv_l, z_tgt.detach()))
+        local_loss = (
+            torch.stack(local_losses).mean()
+            if local_losses
+            else ppg_seq.new_zeros(1).squeeze()
+        )
 
         # ----------------------------------------------------------------
-        # 3. Global dynamics loss  (predict g_{t+H} from g_t)
+        # 3. Global dynamics loss — Gaussian NLL: predict g_{t+H} from g_t
         # ----------------------------------------------------------------
         global_loss = ppg_seq.new_zeros(1).squeeze()
         H = cfg.history_len
@@ -459,19 +512,17 @@ class LeWorldModel(nn.Module):
         if T_seq >= H + horizon:
             global_losses: list[Tensor] = []
             for t in range(T_seq - H - horizon + 1):
-                # Current global state from history [t .. t+H-1]
                 hist = torch.stack(states[t : t + H], dim=1)         # (B, H, state_dim)
                 g_cur = self.global_encoder(hist)                     # (B, global_enc_dim)
 
-                # Target global state from future [t+H .. t+H+horizon-1]
                 fut = torch.stack(tgt_states[t + H : t + H + horizon], dim=1)
                 g_tgt = self.global_encoder(fut.detach())             # (B, global_enc_dim)
                 g_tgt = F.layer_norm(g_tgt, [g_tgt.shape[-1]])
 
                 act_emb = self._action_emb(actions, t + H - 1)
-                g_pred = self.global_predictor(g_cur, act_emb)
+                mu_g, lv_g = self.global_predictor(g_cur, act_emb)
 
-                global_losses.append(F.smooth_l1_loss(g_pred, g_tgt.detach(), beta=cfg.loss_beta))
+                global_losses.append(gaussian_nll(mu_g, lv_g, g_tgt.detach()))
             global_loss = torch.stack(global_losses).mean()
 
         # ----------------------------------------------------------------
@@ -500,12 +551,25 @@ class LeWorldModel(nn.Module):
         jepa_loss = F.smooth_l1_loss(ctx_mean, tgt_patch_norm.detach(), beta=cfg.loss_beta)
 
         # ----------------------------------------------------------------
-        # 5. Combine
+        # 5. VICReg collapse prevention on batch state vectors
+        # ----------------------------------------------------------------
+        # Stack all per-window states (B*T_seq, state_dim) for diversity check
+        all_states = torch.cat(states, dim=0)          # (B*T_seq, state_dim)
+        vc_loss = vicreg_loss(
+            all_states,
+            var_weight=cfg.vicreg_var_w,
+            cov_weight=cfg.vicreg_cov_w,
+            gamma=cfg.vicreg_gamma,
+        )
+
+        # ----------------------------------------------------------------
+        # 6. Combine
         # ----------------------------------------------------------------
         total = (
             cfg.local_loss_weight * local_loss
             + cfg.global_loss_weight * global_loss
             + cfg.jepa_loss_weight * jepa_loss
+            + cfg.vicreg_weight * vc_loss
         )
 
         return {
@@ -513,6 +577,7 @@ class LeWorldModel(nn.Module):
             "local_loss": local_loss,
             "global_loss": global_loss,
             "jepa_loss": jepa_loss,
+            "vicreg_loss": vc_loss,
         }
 
     # ------------------------------------------------------------------
@@ -571,9 +636,12 @@ class LeWorldModel(nn.Module):
     @torch.no_grad()
     def predict_next(
         self, ppg: Tensor, accel: Tensor, action: Optional[Tensor] = None
-    ) -> Tensor:
+    ) -> tuple[Tensor, Tensor]:
         """
-        Predict the latent state of the next window.
+        Predict the Gaussian distribution over the next window's latent state.
+
+        The predicted standard deviation σ can serve as an uncertainty signal
+        for downstream tasks such as anomaly detection.
 
         Args:
             ppg:    (B, ppg_channels, T)
@@ -581,8 +649,10 @@ class LeWorldModel(nn.Module):
             action: (B,) optional integer activity label
 
         Returns:
-            (B, state_dim) predicted next latent state
+            mu    : (B, state_dim) predicted mean of next latent state
+            sigma : (B, state_dim) predicted standard deviation (not log-variance)
         """
         z = self.encode_window(ppg, accel)
         act_emb = self.action_embed(action) if (self.action_embed and action is not None) else None
-        return self.local_predictor(z, act_emb)
+        mu, log_var = self.local_predictor(z, act_emb)
+        return mu, torch.exp(0.5 * log_var)
